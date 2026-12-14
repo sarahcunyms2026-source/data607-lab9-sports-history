@@ -1,0 +1,640 @@
+---
+title: "Lab: Sports History from Documented HTTP APIs"
+subtitle: "DATA 607 · CUNY SPS MS Data Science · Fall 2026 · Professor Darwhin Gomez"
+author: "Student: Sarah Abdelrahman"
+date: today
+format:
+  html:
+    toc: true
+    toc-location: right
+    toc-depth: 3
+    toc-title: "Contents"
+    embed-resources: true
+    code-fold: show
+execute:
+  warning: false
+  message: false
+---
+
+## Sources and documentation
+
+Every dataset in this lab is retrieved from Wikipedia through the documented MediaWiki Action API.
+
+**API and R documentation**
+
+- [MediaWiki Action API documentation](https://www.mediawiki.org/wiki/API:Action_API)
+- [MediaWiki parse module documentation](https://www.mediawiki.org/wiki/Special:ApiHelp/parse)
+- [Wikipedia API endpoint used by the lab](https://en.wikipedia.org/w/api.php)
+- [httr2 documentation](https://httr2.r-lib.org/)
+
+**Wikipedia source pages retrieved through the API**
+
+- [NBA career scoring leaders](https://en.wikipedia.org/wiki/List_of_NBA_career_scoring_leaders)
+- [MLB career home-run leaders](https://en.wikipedia.org/wiki/List_of_Major_League_Baseball_career_home_run_leaders)
+- [NBA champions](https://en.wikipedia.org/wiki/List_of_NBA_champions)
+- [Super Bowl champions](https://en.wikipedia.org/wiki/List_of_Super_Bowl_champions)
+- [Stanley Cup champions](https://en.wikipedia.org/wiki/List_of_Stanley_Cup_champions)
+- [World Series champions](https://en.wikipedia.org/wiki/List_of_World_Series_champions)
+
+## Purpose
+
+In this lab, we use httr2 to request sports-history data from the documented MediaWiki API. We:
+
+- pull all-time NBA regular-season scoring leaders and MLB home-run leaders;
+- save raw API responses and tidy tables in SQLite;
+- retrieve championship tables for the NBA, NFL, NHL, and MLB;
+- aggregate championships by the city where the team won; and
+- create an interactive U.S. state heat map whose hover text lists championship cities.
+
+Wikipedia is a community-maintained source. The reproducibility rule for this lab is to save the
+API URL, revision ID, retrieval time, and raw response before analyzing the data.
+
+## Packages
+
+```{r}
+#| label: packages
+library(httr2)
+library(jsonlite)
+library(rvest)
+library(xml2)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(purrr)
+library(tibble)
+library(readr)
+library(DBI)
+library(RSQLite)
+library(knitr)
+library(DT)
+library(plotly)
+```
+
+## A reusable httr2 JSON request
+
+MediaWiki asks API clients to identify themselves with a useful User-Agent. The function below
+sends a documented HTTP request, checks the response, and returns both parsed JSON and the raw
+text needed for a reproducible SQLite snapshot.
+
+```{r}
+#| label: wiki-request
+wiki_api_json <- function(params) {
+  req <- request("https://en.wikipedia.org/w/api.php") |>
+    req_url_query(!!!params, format = "json", formatversion = 2) |>
+    req_user_agent("CUNY SPS DATA 607 student lab (educational use)") |>
+    req_retry(max_tries = 3)
+
+  resp <- req_perform(req)
+  resp_check_status(resp)
+  raw <- resp_body_string(resp)
+
+  list(
+    url          = req$url,
+    raw          = raw,
+    json         = fromJSON(raw, simplifyVector = FALSE),
+    retrieved_at = format(Sys.time(), tz = "UTC", usetz = TRUE)
+  )
+}
+
+# Parse a page and return its rendered HTML + revision ID
+wiki_parse <- function(page) {
+  wiki_api_json(list(action = "parse", page = page,
+                     prop = "text|revid", redirects = 1))
+}
+
+# Read every table in the API-returned HTML (footnote markers removed)
+api_tables <- function(res) {
+  doc <- read_html(res$json$parse$text)
+  xml_remove(html_elements(doc, "sup.reference"))
+  doc |> html_elements("table") |> html_table()
+}
+
+# Inventory of candidate tables
+table_inventory <- function(tables) {
+  tibble(
+    table_index = seq_along(tables),
+    rows        = map_int(tables, nrow),
+    columns     = map_chr(tables, ~ paste(str_squish(names(.x)), collapse = " | "))
+  )
+}
+```
+
+## Save a raw API snapshot in SQLite
+
+```{r}
+#| label: sqlite-setup
+con <- dbConnect(SQLite(), "sports_history.sqlite")
+
+dbExecute(con, "
+  CREATE TABLE IF NOT EXISTS api_snapshots (
+    page         TEXT,
+    revid        INTEGER,
+    url          TEXT,
+    retrieved_at TEXT,
+    raw_json     TEXT
+  )")
+
+save_snapshot <- function(con, page, res) {
+  dbExecute(con,
+    "INSERT INTO api_snapshots (page, revid, url, retrieved_at, raw_json)
+     VALUES (?, ?, ?, ?, ?)",
+    params = list(page, res$json$parse$revid, res$url, res$retrieved_at, res$raw))
+}
+```
+
+## Pull all-time NBA points leaders
+
+The MediaWiki Parse API returns a page's rendered HTML and revision ID in JSON. This request is an
+API request, not a direct scrape of a web page.
+
+```{r}
+#| label: nba-leaders-pull
+nba_page <- "List_of_NBA_career_scoring_leaders"
+nba_res  <- wiki_parse(nba_page)
+invisible(save_snapshot(con, nba_page, nba_res))
+nba_res$json$parse$revid
+```
+
+## Turn API-returned HTML into tables
+
+The API returns rendered HTML inside its JSON body. We parse only that returned API content and
+inspect the candidate tables before choosing one.
+
+```{r}
+#| label: nba-leaders-tables
+nba_tables <- api_tables(nba_res)
+table_inventory(nba_tables)
+```
+
+## Select and tidy the NBA top 10
+
+The career leaderboard is the table with a "Total points" column. Selecting by column name instead
+of by position keeps the code working if Wikipedia adds or moves tables.
+
+```{r}
+#| label: nba-top10
+nba_board <- nba_tables |>
+  keep(~ any(str_detect(names(.x), regex("Total\\s*points", ignore_case = TRUE)))) |>
+  pluck(1)
+names(nba_board) <- str_squish(names(nba_board))
+names(nba_board)
+
+nba_top10 <- nba_board |>
+  transmute(
+    rank   = as.integer(str_extract(as.character(Rank), "\\d+")),
+    player = str_squish(Player),
+    points = parse_number(as.character(.data[[str_subset(names(nba_board), regex("Total\\s*points", TRUE))[1]]]))
+  ) |>
+  filter(!is.na(rank)) |>
+  arrange(rank) |>
+  slice_head(n = 10)
+
+nba_top10
+dbWriteTable(con, "nba_points_top10", nba_top10, overwrite = TRUE)
+```
+
+## Pull and tidy all-time MLB home-run leaders
+
+```{r}
+#| label: mlb-hr
+mlb_page <- "List_of_Major_League_Baseball_career_home_run_leaders"
+mlb_res  <- wiki_parse(mlb_page)
+invisible(save_snapshot(con, mlb_page, mlb_res))
+
+mlb_tables <- api_tables(mlb_res)
+table_inventory(mlb_tables)
+
+mlb_board <- mlb_tables |>
+  keep(~ "HR" %in% str_squish(names(.x))) |>
+  pluck(1)
+names(mlb_board) <- str_squish(names(mlb_board))
+player_col <- str_subset(names(mlb_board), "^Player")[1]
+
+mlb_top10 <- mlb_board |>
+  transmute(
+    rank      = as.integer(str_extract(as.character(Rank), "\\d+")),
+    player    = str_squish(.data[[player_col]]),
+    home_runs = as.integer(parse_number(as.character(HR)))
+  ) |>
+  filter(!is.na(home_runs)) |>
+  arrange(desc(home_runs)) |>
+  slice_head(n = 10)
+
+mlb_top10
+dbWriteTable(con, "mlb_hr_top10", mlb_top10, overwrite = TRUE)
+```
+
+## Championship sources for four leagues
+
+The championship pages have different formats, so we inspect the tables first rather than
+assuming every page uses the same column names. NBA example:
+
+```{r}
+#| label: championship-inventory
+nba_champ_res <- wiki_parse("List_of_NBA_champions")
+invisible(save_snapshot(con, "List_of_NBA_champions", nba_champ_res))
+table_inventory(api_tables(nba_champ_res))
+```
+
+## Challenges for a two-point final-grade boost
+
+Both challenges below build on the API data above.
+
+### Challenge 1: Create the tables
+
+**Rule for `winning_city`.** The city is the home market named in the team's name *at the time it won*
+(Minneapolis Lakers -> Minneapolis, Brooklyn Dodgers -> New York). Teams with a regional name
+(New England, Golden State, Minnesota, Tampa Bay, Carolina, Texas, Colorado, Florida, New Jersey, Vegas)
+are assigned the city where their home arena or stadium was when they won. Canadian NHL and MLB
+titles stay in the table with a province code (ON, QC, AB) and are left off the U.S. map.
+
+```{r}
+#| label: challenge-helpers
+# Self-contained MediaWiki Parse API helper for the challenge blocks.
+# Returns every "wikitable" on the page plus the revision ID and retrieval time.
+get_wiki_tables <- function(page) {
+  resp <- request("https://en.wikipedia.org/w/api.php") |>
+    req_url_query(
+      action = "parse", page = page, prop = "text|revid",
+      format = "json", formatversion = 2, redirects = 1
+    ) |>
+    req_user_agent("CUNY SPS DATA 607 student lab (educational use)") |>
+    req_retry(max_tries = 3) |>
+    req_perform()
+
+  body <- resp_body_json(resp)
+  doc  <- read_html(body$parse$text)
+
+  # Remove footnote markers and hidden sort keys before reading the tables
+  xml_remove(html_elements(doc, "sup.reference, .sortkey, span[style*='display:none']"))
+
+  tables <- doc |>
+    html_elements("table.wikitable") |>
+    html_table() |>
+    map(function(t) {
+      names(t) <- make.unique(str_squish(names(t)))
+      mutate(t, across(everything(), as.character))
+    })
+
+  list(page = page, revid = body$parse$revid,
+       retrieved_at = format(Sys.time(), tz = "UTC", usetz = TRUE),
+       tables = tables)
+}
+
+# First column name matching a pattern (NA if none)
+find_col <- function(tbl, pattern) {
+  str_subset(names(tbl), regex(pattern, ignore_case = TRUE))[1]
+}
+
+# Strip league tags, title counts, footnote symbols, trailing records
+clean_team <- function(x) {
+  x |>
+    str_remove_all("\\([^)]*\\)") |>
+    str_remove_all("\\[[^\\]]*\\]") |>
+    str_remove_all("[*^†‡§#¤]") |>
+    str_remove("[\\s\\d–,.-]+$") |>
+    str_squish()
+}
+
+# "1957, 1959–1966" -> 1957 1959 1960 ... 1966
+expand_years <- function(x) {
+  x <- coalesce(x, "")
+  range_pat <- "((?:19|20)\\d{2})\\s*[–-]\\s*((?:19|20)\\d{2})"
+  ranges  <- str_match_all(x, range_pat)[[1]]
+  singles <- str_remove_all(x, range_pat) |>
+    str_extract_all("(19|20)\\d{2}") |>
+    pluck(1) |>
+    as.integer()
+  spans <- unlist(map2(as.integer(ranges[, 2]), as.integer(ranges[, 3]), seq))
+  sort(c(singles, spans))
+}
+
+# Rows whose winning-team cell says the title was not played or awarded
+no_title <- regex("cancel|not awarded|not played|no series|not held|lockout|strike",
+                  ignore_case = TRUE)
+```
+
+```{r}
+#| label: challenge-pull
+pages <- c(
+  NBA = "List_of_NBA_champions",
+  NFL = "List_of_Super_Bowl_champions",
+  NHL = "List_of_Stanley_Cup_champions",
+  MLB = "List_of_World_Series_champions"
+)
+
+src <- map(pages, get_wiki_tables)
+
+# Reproducibility log: page, revision ID, retrieval time
+championship_sources <- tibble(
+  league       = names(src),
+  page         = map_chr(src, "page"),
+  revid        = map_int(src, "revid"),
+  retrieved_at = map_chr(src, "retrieved_at")
+)
+kable(championship_sources, caption = "Championship pages retrieved through the MediaWiki API")
+```
+
+```{r}
+#| label: challenge-nba
+# The NBA Finals table lists both finalists, so the franchise summary table's
+# "Year(s) won" column is used to know who won each year.
+nba_summary <- src$NBA$tables |>
+  keep(~ !is.na(find_col(.x, "year\\(s\\) won"))) |>
+  pluck(1)
+
+nba_team_col <- coalesce(find_col(nba_summary, "^team"), names(nba_summary)[1])
+nba_yrs_col  <- find_col(nba_summary, "year\\(s\\) won")
+
+# Name the franchise used in the season it won (only relocated winners need a row)
+nba_eras <- tribble(
+  ~pattern,              ~from, ~to,  ~team_name,
+  "Lakers",               1947, 1960, "Minneapolis Lakers",
+  "Warriors",             1946, 1962, "Philadelphia Warriors",
+  "Warriors",             1963, 1971, "San Francisco Warriors",
+  "Kings|Royals",         1946, 1957, "Rochester Royals",
+  "Hawks",                1955, 1968, "St. Louis Hawks",
+  "76ers|Nationals",      1946, 1963, "Syracuse Nationals",
+  "Wizards|Bullets",      1974, 1997, "Washington Bullets",
+  "Thunder|SuperSonics",  1967, 2008, "Seattle SuperSonics"
+)
+
+nba_name_at <- function(franchise, season) {
+  hit <- filter(nba_eras,
+                str_detect(.env$franchise, pattern),
+                .env$season >= from, .env$season <= to)
+  if (nrow(hit) > 0) hit$team_name[1] else franchise
+}
+
+nba_clean <- nba_summary |>
+  transmute(franchise = clean_team(.data[[nba_team_col]]),
+            season    = map(.data[[nba_yrs_col]], expand_years)) |>
+  unnest_longer(season) |>
+  filter(!is.na(season), franchise != "") |>
+  mutate(league = "NBA",
+         season = as.integer(season),
+         winning_team = map2_chr(franchise, season, nba_name_at)) |>
+  select(league, season, winning_team)
+
+# Check: titles found should equal the summary table's "Wins" total
+nba_wins_col <- find_col(nba_summary, "^wins")
+if (!is.na(nba_wins_col)) {
+  expected <- sum(as.integer(str_extract(nba_summary[[nba_wins_col]], "\\d+")), na.rm = TRUE)
+  cat("NBA titles parsed:", nrow(nba_clean), "| Wins column total:", expected, "\n")
+}
+```
+
+```{r}
+#| label: challenge-nfl
+# Super Bowl table: keep games that have a final score (drops future games).
+# Season = NFL season, i.e. the year before the January/February game.
+nfl_tbl <- src$NFL$tables |>
+  keep(~ !is.na(find_col(.x, "^winning team"))) |>
+  (\(h) h[[which.max(map_int(h, nrow))]])()
+
+nfl_date_col  <- find_col(nfl_tbl, "season|date")
+nfl_score_col <- find_col(nfl_tbl, "score")
+nfl_win_col   <- find_col(nfl_tbl, "^winning team")
+
+nfl_clean <- nfl_tbl |>
+  transmute(
+    league = "NFL",
+    season = map_int(str_extract_all(.data[[nfl_date_col]], "(19|20)\\d{2}"),
+                     ~ if (length(.x)) max(as.integer(.x)) - 1L else NA_integer_),
+    winning_team = clean_team(.data[[nfl_win_col]])
+  ) |>
+  filter(!is.na(season),
+         winning_team != "",
+         !str_detect(winning_team, regex("^(winning team|tbd|tba)$", ignore_case = TRUE)),
+         season < as.integer(format(Sys.Date(), "%Y"))) |>   # drop future games
+  distinct(league, season, .keep_all = TRUE)
+```
+
+```{r}
+#| label: challenge-nhl-mlb
+# Stanley Cup and World Series pages both have "Year" + "Winning team" columns,
+# sometimes split across several era tables, so all matching tables are stacked.
+winners_by_year <- function(source, league, first_season, drop_pattern = NULL) {
+  source$tables |>
+    keep(~ !is.na(find_col(.x, "^winning team")) && !is.na(find_col(.x, "^year"))) |>
+    map(function(t) {
+      transmute(t,
+                team_raw = .data[[find_col(t, "^winning team")]],
+                season   = as.integer(str_extract(.data[[find_col(t, "^year")]],
+                                                  "(18|19|20)\\d{2}")))
+    }) |>
+    list_rbind() |>
+    filter(!is.na(season), season >= first_season,
+           !str_detect(coalesce(team_raw, ""), no_title)) |>
+    filter(if (is.null(drop_pattern)) TRUE else !str_detect(team_raw, drop_pattern)) |>
+    mutate(league = league, winning_team = clean_team(team_raw)) |>
+    filter(winning_team != "",
+           !str_detect(winning_team, regex("^winning team", ignore_case = TRUE))) |>
+    distinct(league, season, .keep_all = TRUE) |>
+    select(league, season, winning_team)
+}
+
+# NHL: Stanley Cups won by NHL teams (NHL founded 1917-18); drop WCHL/PCHA winners
+nhl_clean <- winners_by_year(src$NHL, "NHL", 1918, drop_pattern = "WCHL|PCHA|WHL")
+
+# MLB: modern World Series from 1903
+mlb_clean <- winners_by_year(src$MLB, "MLB", 1903)
+```
+
+```{r}
+#| label: challenge-city-lookup
+# Ordered lookup: the first pattern that matches the team name wins,
+# so specific/regional names come before generic city names.
+city_lookup <- tribble(
+  ~pattern,              ~city,             ~state,
+  "Golden State",        "Oakland",         "CA",  # 2022+ fixed below (Chase Center, SF)
+  "New England",         "Foxborough",      "MA",
+  "Minnesota|Minneapolis","Minneapolis",    "MN",
+  "Tampa Bay",           "Tampa",           "FL",
+  "Carolina",            "Raleigh",         "NC",
+  "Arizona",             "Phoenix",         "AZ",
+  "Texas",               "Arlington",       "TX",
+  "Colorado",            "Denver",          "CO",
+  "Florida Marlins",     "Miami",           "FL",
+  "Florida Panthers",    "Sunrise",         "FL",
+  "New Jersey",          "East Rutherford", "NJ",
+  "Vegas",               "Las Vegas",       "NV",
+  "Anaheim",             "Anaheim",         "CA",
+  "Indiana",             "Indianapolis",    "IN",
+  "Utah",                "Salt Lake City",  "UT",
+  "Tennessee",           "Nashville",       "TN",
+  "Washington",          "Washington",      "DC",
+  "Brooklyn",            "New York",        "NY",
+  "New York",            "New York",        "NY",
+  "Los Angeles",         "Los Angeles",     "CA",
+  "San Francisco",       "San Francisco",   "CA",
+  "Oakland",             "Oakland",         "CA",
+  "San Diego",           "San Diego",       "CA",
+  "Sacramento",          "Sacramento",      "CA",
+  "San Antonio",         "San Antonio",     "TX",
+  "Houston",             "Houston",         "TX",
+  "Dallas",              "Dallas",          "TX",
+  "Boston",              "Boston",          "MA",
+  "Chicago",             "Chicago",         "IL",
+  "Philadelphia",        "Philadelphia",    "PA",
+  "Pittsburgh",          "Pittsburgh",      "PA",
+  "Detroit",             "Detroit",         "MI",
+  "Cleveland",           "Cleveland",       "OH",
+  "Cincinnati",          "Cincinnati",      "OH",
+  "Columbus",            "Columbus",        "OH",
+  "St\\.? Louis",        "St. Louis",       "MO",
+  "Kansas City",         "Kansas City",     "MO",
+  "Milwaukee",           "Milwaukee",       "WI",
+  "Green Bay",           "Green Bay",       "WI",
+  "Baltimore",           "Baltimore",       "MD",
+  "Miami",               "Miami",           "FL",
+  "Orlando",             "Orlando",         "FL",
+  "Jacksonville",        "Jacksonville",    "FL",
+  "Atlanta",             "Atlanta",         "GA",
+  "Charlotte",           "Charlotte",       "NC",
+  "Denver",              "Denver",          "CO",
+  "Seattle",             "Seattle",         "WA",
+  "Portland",            "Portland",        "OR",
+  "Indianapolis",        "Indianapolis",    "IN",
+  "New Orleans",         "New Orleans",     "LA",
+  "Memphis",             "Memphis",         "TN",
+  "Nashville",           "Nashville",       "TN",
+  "Oklahoma City",       "Oklahoma City",   "OK",
+  "Phoenix",             "Phoenix",         "AZ",
+  "Buffalo",             "Buffalo",         "NY",
+  "Syracuse",            "Syracuse",        "NY",
+  "Rochester",           "Rochester",       "NY",
+  "Toronto",             "Toronto",         "ON",
+  "Montr[eé]al",         "Montreal",        "QC",
+  "Ottawa",              "Ottawa",          "ON",
+  "Edmonton",            "Edmonton",        "AB",
+  "Calgary",             "Calgary",         "AB",
+  "Winnipeg",            "Winnipeg",        "MB",
+  "Vancouver",           "Vancouver",       "BC"
+)
+
+first_match <- function(team) {
+  which(str_detect(team, regex(city_lookup$pattern, ignore_case = TRUE)))[1]
+}
+```
+
+```{r}
+#| label: championships-clean
+championships_clean <- bind_rows(nba_clean, nfl_clean, nhl_clean, mlb_clean) |>
+  mutate(
+    idx          = map_int(winning_team, first_match),
+    winning_city = city_lookup$city[idx],
+    state_abbr   = city_lookup$state[idx],
+    # Golden State: Oakland arena through 2019, San Francisco from 2019-20 on
+    winning_city = if_else(str_detect(winning_team, "Golden State") & season >= 2020,
+                           "San Francisco", winning_city)
+  ) |>
+  select(league, season, winning_team, winning_city, state_abbr) |>
+  arrange(league, season)
+
+# Quality checks: unmatched teams and coverage by league
+unmatched <- championships_clean |>
+  filter(is.na(winning_city)) |>
+  distinct(league, winning_team)
+if (nrow(unmatched) > 0) {
+  warning("Teams with no city match - add them to city_lookup:\n",
+          paste(unmatched$league, unmatched$winning_team, collapse = "\n"))
+}
+
+championships_clean |>
+  group_by(league) |>
+  summarise(titles = n(), first = min(season), last = max(season), .groups = "drop") |>
+  kable(caption = "Coverage check by league")
+
+# Save the tidy table and its source log in SQLite
+if (exists("con") && DBI::dbIsValid(con)) {
+  DBI::dbWriteTable(con, "championships_clean", championships_clean, overwrite = TRUE)
+  DBI::dbWriteTable(con, "championship_sources", championship_sources, overwrite = TRUE)
+}
+
+championships_clean |>
+  filter(winning_team %in% c("Los Angeles Lakers", "Minneapolis Lakers")) |>
+  slice_head(n = 6) |>
+  kable(caption = "Sample rows of championships_clean")
+```
+
+#### Championship totals by city, team, and league
+
+```{r}
+#| label: table-city-team-league
+city_team_totals <- championships_clean |>
+  count(winning_city, winning_team, league, name = "championships") |>
+  arrange(desc(championships), winning_city)
+
+datatable(city_team_totals, rownames = FALSE,
+          options = list(pageLength = 10, order = list(list(3, "desc"))))
+```
+
+#### The three cities with the most championships
+
+```{r}
+#| label: table-top-cities
+championships_clean |>
+  count(winning_city, state_abbr, name = "championships") |>
+  slice_max(championships, n = 3, with_ties = TRUE) |>
+  kable(caption = "Top three championship cities (ties kept)")
+```
+
+### Challenge 2: Create the map
+
+```{r}
+#| label: map-state-heat
+us_states <- tibble(state_abbr = c(state.abb, "DC"))
+
+state_summary <- championships_clean |>
+  filter(state_abbr %in% us_states$state_abbr) |>      # Canadian titles left off
+  group_by(state_abbr) |>
+  summarise(championships = n(),
+            cities = paste(sort(unique(winning_city)), collapse = ", "),
+            .groups = "drop") |>
+  right_join(us_states, by = "state_abbr") |>
+  mutate(championships = coalesce(championships, 0L),
+         cities = coalesce(cities, "None"),
+         hover = paste0(state_abbr,
+                        "<br>Championships: ", championships,
+                        "<br>Cities: ", cities))
+
+plot_geo(state_summary, locationmode = "USA-states") |>
+  add_trace(type = "choropleth",
+            locations = ~state_abbr,
+            z = ~championships,
+            color = ~championships,
+            colors = "Reds",
+            text = ~hover,
+            hoverinfo = "text",
+            marker = list(line = list(color = "white", width = 0.6))) |>
+  colorbar(title = "Championships") |>
+  layout(title = "NBA, NFL, NHL and MLB championships by state",
+         geo = list(scope = "usa",
+                    projection = list(type = "albers usa"),
+                    showlakes = TRUE,
+                    lakecolor = toRGB("white")))
+```
+
+## Close the database connection
+
+```{r}
+#| label: close-db
+dbListTables(con)
+dbDisconnect(con)
+```
+
+## Final reflection
+
+In this lab, I learned that I can use an API to pull information from Wikipedia and analyze it in R, even without having my own database. The MediaWiki API let me treat public web pages as a data source, and saving the revision ID and raw response made the results reproducible. The hardest part for me was combining the championship tables from four leagues into one clean table. Each Wikipedia page had a different structure, so each league needed its own cleaning step before the tables could be merged. Rendering the document was also a challenge: my first render failed because the file was set to PDF, which cannot display the interactive map, and later errors came from an empty NFL table and a home-run column that was read as numbers instead of text. If I redesigned championships_clean, I would add latitude and longitude for each city so the championships could be shown as points on the map instead of only shading states. I would also add a separate map for Canadian teams instead of leaving them out, and a stadium-location column, since teams like the New York Giants play in New Jersey.
+
+## Sources, textbook, and AI-use disclosure
+
+- **Claude** (Anthropic, Claude Opus 5.5), https://claude.ai. I used Claude to:
+  (1) explain the lab requirements to me .
+  (2) fix rendering errors (PDF output with HTML widgets, an empty NFL table, and a
+  numeric HR column);
+  (3) set up the Quarto header and table of contents
+- Plotly for R, choropleth maps: https://plotly.com/r/choropleth-maps/
+- DT package documentation: https://rstudio.github.io/DT/
+- Quarto HTML options (table of contents): https://quarto.org/docs/output-formats/html-basics.html
